@@ -140,7 +140,7 @@ body {
 .copy-btn:hover { background: var(--accent); color: #fff; }
 .copy-btn.copied { background: #2e7d32; border-color: #2e7d32; color: #fff; }
 
-.upload-status { display: block; margin-top: 10px; font-size: .78rem; font-weight: 600; }
+.upload-status { display: block; margin-top: 10px; font-size: .78rem; font-weight: 600; white-space: pre-line; text-align: left; }
 .status-ok { color: #2e7d32; }
 .status-error { color: #e53935; }
 
@@ -365,6 +365,21 @@ const CSV_PROMPT = `# 目的
 
 3. correct_answers（正解）には丸数字（①等）を使わず、必ず「半角数字（1, 2, 3...）」または「符号（-）」で出力してください。
 
+4. mark_ids（解答番号）は科目内で重複させないでください。1つの解答番号は必ず1行だけに登場させます。
+   同じ設問名（question_label）の行を2つ作らないでください。1設問＝1行です。
+
+5. 複数の解答番号で1つの設問になる場合（完答）は、1行にまとめてください。
+   mark_ids と correct_answers はどちらもカンマ区切りで、CSVの引用符で囲みます。
+   例: "20,21","2,3"   ← 正しい
+   例: 20・21,2・3     ← 中黒区切りは禁止
+   mark_ids の個数と correct_answers の個数は必ず一致させ、順番も解答番号に対応させてください。
+
+6. rule_type は、解答番号が1個なら SINGLE、2個以上（完答）なら KANTO です。
+   options_type は NUM_0_8 / NUM_0_9 / CIRCLE_NUM / MATH / KATAKANA のいずれかです。
+   correct_answers の値は、必ずその options_type の選択肢の中にある値にしてください。
+
+7. points（配点）の合計が、その科目の満点（通常100点、リスニング・リーディングは各100点、国語は現代文・古文・漢文で分ける場合は各分野の満点）と一致するか、出力前に確認してください。
+
 # CSVフォーマット（ヘッダー）
 subject,question_label,mark_ids,correct_answers,points,rule_type,options_type
 
@@ -386,6 +401,7 @@ const state = {
   activeSubject: null,
   answers: {},
   submitted: false,
+  resultsStale: false,
   savedThisSubmission: false,
   history: [],             // [{ts, subject, score, maxScore}]
 };
@@ -438,11 +454,11 @@ const CIRCLE_TO_DIGIT = {
 function normalizeAnswer(value) {
   if (value === undefined || value === null) return "";
   let s = String(value).trim();
-  if (Object.prototype.hasOwnProperty.call(CIRCLE_TO_DIGIT, s)) {
-    return CIRCLE_TO_DIGIT[s];
-  }
-  s = s.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
-  s = s.replace(/－/g, "-");
+  s = s.replace(/[①-⑨]/g, ch => CIRCLE_TO_DIGIT[ch] || ch);
+  s = s.replace(/[０-９Ａ-Ｚａ-ｚ]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+  s = s.replace(/[－−]/g, "-").replace(/＋/g, "+");
+  s = s.replace(/\s+/g, "");
+  if (s === "+-" || s === "-+") s = "±";
   return s;
 }
 
@@ -463,7 +479,8 @@ function parseList(value) {
   if (value === undefined || value === null) return [];
   const s = String(value).trim();
   if (s === "") return [];
-  return s.split(",").map(x => x.trim());
+  // AI生成CSVでは "2・3" のように中黒区切りで来ることがあるため、区切り文字を広く受ける
+  return s.split(/[,・、/／;；\s]+/).map(x => x.trim()).filter(x => x !== "");
 }
 
 function fmtNum(x) {
@@ -522,16 +539,14 @@ function gradeQuestion(row, getAnswer) {
   const userVals = markIds.map(mid => getAnswer(mid));
 
   let got = 0;
-  if (rule === "SINGLE") {
-    if (markIds.length && correct.length && userVals[0] !== "" && valuesEqual(userVals[0], correct[0])) {
-      got = points;
-    }
-  } else if (rule === "KANTO") {
-    if (arraysEqualNormalized(userVals, correct)) {
-      got = points;
-    }
-  } else {
-    console.warn(`未対応のrule_typeです: "${rule}"（${row.question_label}）。0点として扱います。`);
+  if (rule !== "SINGLE" && rule !== "KANTO") {
+    console.warn(`未対応のrule_typeです: "${rule}"（${row.question_label}）。解答番号の個数で判定します。`);
+  }
+  if (markIds.length > 1 || correct.length > 1) {
+    // 複数解答番号（完答）。SINGLEと書かれていても先頭だけ見て満点にしない
+    if (arraysEqualNormalized(userVals, correct)) got = points;
+  } else if (markIds.length && correct.length && userVals[0] !== "" && valuesEqual(userVals[0], correct[0])) {
+    got = points;
   }
 
   const icon = (points > 0 && got >= points) ? "○" : "✕";
@@ -552,7 +567,9 @@ function loadHistory() {
     const raw = localStorage.getItem(HISTORY_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(h => h && typeof h.subject === "string" && Number.isFinite(h.ts)
+      && Number.isFinite(h.score) && Number.isFinite(h.maxScore));
   } catch (e) {
     console.warn("履歴の読み込みに失敗しました:", e);
     return [];
@@ -579,6 +596,52 @@ function addHistoryEntry(subject, score, maxScore) {
 function clearHistoryData() {
   state.history = [];
   persistHistory([]);
+}
+
+/* =========================================================
+   7.5 CSVデータ検証（構造の不整合を警告する。正解の中身は変えない）
+========================================================= */
+function validateRows(rows) {
+  const warnings = [];
+  const seenLabels = new Set();
+  const seenMarks = new Set();
+  rows.forEach((row, idx) => {
+    const where = `${row.subject || "(科目なし)"} ${row.question_label || "(設問名なし)"}（${idx + 2}行目）`;
+    if (!row.subject) warnings.push(`${where}: subjectが空です`);
+    else if (!SUBJECT_TO_CATEGORY[row.subject]) warnings.push(`${where}: 科目名「${row.subject}」は許可リストにありません`);
+    const labelKey = row.subject + "\t" + row.question_label;
+    if (seenLabels.has(labelKey)) warnings.push(`${where}: 設問名が重複しています（配点が二重に数えられている可能性があります）`);
+    seenLabels.add(labelKey);
+    const markIds = parseList(row.mark_ids);
+    const correct = parseList(row.correct_answers);
+    if (markIds.length === 0) warnings.push(`${where}: mark_idsが空です`);
+    if (correct.length === 0) warnings.push(`${where}: correct_answersが空です`);
+    if (markIds.length && correct.length && markIds.length !== correct.length) {
+      warnings.push(`${where}: 解答番号の個数（${markIds.length}個）と正解の個数（${correct.length}個）が一致しません`);
+    }
+    markIds.forEach(mid => {
+      const k = row.subject + "\t" + mid;
+      if (seenMarks.has(k)) warnings.push(`${where}: 解答番号 ${mid} が他の設問と重複しています（回答が共有されます）`);
+      seenMarks.add(k);
+    });
+    const rule = String(row.rule_type).trim();
+    if (rule !== "SINGLE" && rule !== "KANTO") warnings.push(`${where}: rule_type「${rule}」は未対応です（SINGLE/KANTOのみ）`);
+    if (rule === "SINGLE" && markIds.length > 1) warnings.push(`${where}: SINGLEなのに解答番号が${markIds.length}個あります（完答として判定します）`);
+    const optionsType = String(row.options_type).trim();
+    if (!OPTIONS_MAP[optionsType]) {
+      warnings.push(`${where}: options_type「${optionsType}」は未対応です（数字ボタンで表示します）`);
+    } else {
+      const opts = OPTIONS_MAP[optionsType].map(normalizeAnswer);
+      correct.forEach(c => {
+        if (!opts.includes(normalizeAnswer(c))) {
+          warnings.push(`${where}: 正解「${c}」が選択肢（${optionsType}）にありません。この設問は正解を選べません`);
+        }
+      });
+    }
+    const pts = parseFloat(row.points);
+    if (Number.isNaN(pts) || pts <= 0) warnings.push(`${where}: 配点「${row.points}」が不正です`);
+  });
+  return warnings;
 }
 
 /* =========================================================
@@ -611,7 +674,18 @@ function loadCSVText(text, sourceLabel) {
     state.submitted = false;
     render();
     const subjects = [...new Set(rows.map(r => r.subject).filter(Boolean))];
-    showUploadStatus(`✓ ${rows.length}件の問題データを読み込みました（${sourceLabel}）。検出された教科: ${subjects.join("、")}`, false);
+    const totals = subjects.map(subj => {
+      const sum = rows.filter(r => r.subject === subj).reduce((acc, r) => acc + (parseFloat(r.points) || 0), 0);
+      return `${subj} 合計${fmtNum(sum)}点`;
+    });
+    let msg = `✓ ${rows.length}件の問題データを読み込みました（${sourceLabel}）。配点: ${totals.join(" / ")}`;
+    const warnings = validateRows(rows);
+    if (warnings.length) {
+      const shown = warnings.slice(0, 8);
+      msg += `\n⚠ データの不整合が${warnings.length}件あります:\n・` + shown.join("\n・");
+      if (warnings.length > shown.length) msg += `\n・…ほか${warnings.length - shown.length}件`;
+    }
+    showUploadStatus(msg, warnings.length > 0);
   } catch (err) {
     showUploadStatus("CSVの読み込みに失敗しました: " + err.message, true);
   }
@@ -716,9 +790,19 @@ function renderSelectionScreen() {
     const file = e.target.files[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = ev => loadCSVText(ev.target.result, "ファイル: " + file.name);
+    reader.onload = ev => {
+      const buf = ev.target.result;
+      let text;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      } catch (e) {
+        // Excel等で作ったShift_JISのCSVに対応
+        text = new TextDecoder("shift-jis").decode(buf);
+      }
+      loadCSVText(text, "ファイル: " + file.name);
+    };
     reader.onerror = () => showUploadStatus("ファイルの読み込みに失敗しました。下の貼り付け欄をお試しください。", true);
-    reader.readAsText(file, "utf-8");
+    reader.readAsArrayBuffer(file);
   });
 
   document.getElementById("csvPasteBtn").addEventListener("click", () => {
@@ -777,14 +861,15 @@ let chartInstance = null;
 
 function buildChartConfig() {
   const sorted = [...state.history].sort((a, b) => a.ts - b.ts);
-  const labels = [...new Set(sorted.map(h => formatDateTime(h.ts)))];
+  // 同じ分に複数回セーブしても点が重なって消えないよう、連番で区別する
+  const labelOf = (h, i) => formatDateTime(h.ts) + " #" + (i + 1);
+  const labels = sorted.map(labelOf);
   const subjects = [...new Set(sorted.map(h => h.subject))];
 
   const datasets = subjects.map(subj => {
     const color = colorOf(subj);
-    const bySubject = sorted.filter(h => h.subject === subj);
     const dataMap = {};
-    bySubject.forEach(h => { dataMap[formatDateTime(h.ts)] = scorePercent(h.score, h.maxScore); });
+    sorted.forEach((h, i) => { if (h.subject === subj) dataMap[labelOf(h, i)] = scorePercent(h.score, h.maxScore); });
     return {
       label: subj,
       data: labels.map(l => (l in dataMap ? dataMap[l] : null)),
@@ -865,8 +950,9 @@ function renderQuizScreen() {
         <div class="score-num">${fmtNum(total)} / ${fmtNum(maxTotal)}</div>
         <div class="score-label">合計得点</div>
       </div>
-      <button type="button" class="save-btn" id="saveBtn" ${state.savedThisSubmission ? "disabled" : ""}>
-        ${state.savedThisSubmission ? "✓ セーブしました！" : "💾 この結果を履歴にセーブする"}
+      ${state.resultsStale ? `<div class="empty-msg warn" style="margin-bottom:14px;">回答が変更されました。下の「再採点する」を押してからセーブしてください。</div>` : ""}
+      <button type="button" class="save-btn" id="saveBtn" ${(state.savedThisSubmission || state.resultsStale) ? "disabled" : ""}>
+        ${state.savedThisSubmission ? "✓ セーブしました！" : state.resultsStale ? "再採点してからセーブできます" : "💾 この結果を履歴にセーブする"}
       </button>
       <table class="result-table margin-b">
         <tr><th class="left">問題名</th><th>自分の解答</th><th>正解</th><th>得点/配点</th><th>判定</th></tr>
@@ -918,11 +1004,20 @@ function renderQuizScreen() {
       document.querySelectorAll(`.opt-btn[data-mark="${CSS.escape(mid)}"]`).forEach(b => {
         b.classList.toggle("selected", b.dataset.value === val);
       });
+      if (state.submitted && !state.resultsStale) {
+        // 表示中の結果と回答がずれたら、古い得点をセーブできないようにする
+        state.resultsStale = true;
+        state.savedThisSubmission = false;
+        const y = window.scrollY;
+        render();
+        window.scrollTo(0, y);
+      }
     });
   });
 
   document.getElementById("submitBtn").addEventListener("click", () => {
     state.submitted = true;
+    state.resultsStale = false;
     state.savedThisSubmission = false;
     render();
     window.scrollTo({ top: 0, behavior: "smooth" });
