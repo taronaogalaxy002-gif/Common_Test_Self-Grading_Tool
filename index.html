@@ -14,6 +14,10 @@
   --accent-border: #546E7A55;
   --accent-grad: #546E7Acc;
   --save: #00897B;
+  --opt-w: 38px;
+  --opt-h: 36px;
+  --opt-radius: 9px;
+  --opt-font: .86rem;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
@@ -194,25 +198,73 @@ body {
 .question-card {
   background: #fff; border: 1px solid #ececec; border-radius: 12px;
   padding: 14px 16px; margin-bottom: 14px; box-shadow: 0 2px 8px rgba(0,0,0,.03);
+  max-width: 100%; min-width: 0; box-sizing: border-box; overflow-wrap: anywhere;
 }
 .q-label { font-weight: 700; font-size: .93rem; margin-bottom: 10px; }
 .mark-label { font-size: .76rem; color: #888; margin: 8px 0 4px; }
 
-.option-group { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 4px; }
+.option-group {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px;
+  max-width: 100%; min-width: 0; box-sizing: border-box;
+}
 .opt-btn {
-  min-width: 38px;
-  padding: 7px 6px;
+  width: var(--opt-w);
+  height: var(--opt-h);
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
   border: 2px solid var(--accent-border);
-  border-radius: 9px;
+  border-radius: var(--opt-radius);
   background: #fff;
-  font-size: .86rem;
+  font-size: var(--opt-font);
   font-weight: 600;
   color: #333;
   cursor: pointer;
-  transition: all .1s ease;
+  transition: background .1s ease, border-color .1s ease, color .1s ease;
   flex: 0 0 auto;
   font-family: inherit;
+  display: inline-flex; align-items: center; justify-content: center;
+  line-height: 1; box-sizing: border-box; overflow: hidden;
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation;
 }
+
+/* ---- 操作UI設定（上部フローティング） ---- */
+.ui-panel {
+  position: fixed; top: 8px; right: 8px; z-index: 900;
+  width: min(280px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px); box-sizing: border-box;
+  background: #fff; border: 1px solid #ddd; border-radius: 12px;
+  box-shadow: 0 4px 16px rgba(0,0,0,.14); color: #232323;
+  font-size: .82rem;
+}
+.ui-panel-head {
+  width: 100%; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 8px 12px; background: none; border: none; cursor: pointer;
+  font: inherit; font-weight: 700; color: #333; text-align: left;
+  border-radius: 12px; box-sizing: border-box;
+}
+.ui-panel-head .chev { color: #888; font-weight: 400; }
+.ui-panel-body { padding: 0 12px 12px; }
+.ui-panel.collapsed .ui-panel-body { display: none; }
+.ui-row { margin-top: 8px; }
+.ui-row-label {
+  display: flex; justify-content: space-between; align-items: baseline;
+  font-weight: 600; color: #444; margin-bottom: 4px;
+}
+.ui-row-label .val { color: #777; font-weight: 400; font-variant-numeric: tabular-nums; }
+.ui-panel input[type="range"] { width: 100%; max-width: 100%; margin: 0; accent-color: var(--accent); box-sizing: border-box; }
+.ui-seg { display: flex; gap: 8px; }
+.ui-seg button, .ui-actions button {
+  flex: 1 1 0; min-width: 0; padding: 8px 4px; border-radius: 8px;
+  border: 1px solid #d8d8d8; background: #fff; color: #333;
+  font: inherit; font-size: .8rem; font-weight: 600; cursor: pointer;
+  white-space: nowrap; box-sizing: border-box;
+}
+.ui-seg button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.ui-actions { display: flex; gap: 8px; margin-top: 8px; }
+.ui-actions button:disabled { color: #bbb; border-color: #e8e8e8; cursor: default; }
+.ui-actions .danger { color: #b3261e; }
+.ui-actions .danger:disabled { color: #bbb; }
 .opt-btn:hover { border-color: var(--accent); }
 .opt-btn.selected { background: var(--accent); border-color: var(--accent); color: #fff; }
 
@@ -406,6 +458,9 @@ const state = {
   resultsStale: false,
   savedThisSubmission: false,
   history: [],             // [{ts, subject, score, maxScore}]
+  undoStack: [],           // 回答スナップショット（変更前）
+  redoStack: [],
+  uiPanelOpen: false,
 };
 
 const app = document.getElementById("app");
@@ -673,6 +728,7 @@ function loadCSVText(text, sourceLabel) {
     state.screen = "top";
     state.activeSubject = null;
     state.answers = {};
+    resetAnswerHistory();
     state.submitted = false;
     render();
     const subjects = [...new Set(rows.map(r => r.subject).filter(Boolean))];
@@ -691,6 +747,152 @@ function loadCSVText(text, sourceLabel) {
   } catch (err) {
     showUploadStatus("CSVの読み込みに失敗しました: " + err.message, true);
   }
+}
+
+/* =========================================================
+   8.5 操作UI設定（ボタンサイズ・形）と回答履歴（undo/redo）
+========================================================= */
+const UI_SETTINGS_KEY = "kyotsuGradingUiSettings";
+const OPT_SIZE_MIN = 28, OPT_SIZE_MAX = 64, OPT_SIZE_DEFAULT = 38;
+const OPT_SHAPES = ["square", "mark", "round"];
+const uiSettings = { size: OPT_SIZE_DEFAULT, shape: "square" };
+
+function loadUiSettings() {
+  try {
+    const raw = localStorage.getItem(UI_SETTINGS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && Number.isFinite(parsed.size)) {
+      uiSettings.size = Math.min(OPT_SIZE_MAX, Math.max(OPT_SIZE_MIN, Math.round(parsed.size)));
+    }
+    if (parsed && OPT_SHAPES.includes(parsed.shape)) uiSettings.shape = parsed.shape;
+  } catch (e) { console.warn("操作UI設定の読み込みに失敗しました:", e); }
+}
+function saveUiSettings() {
+  try { localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify(uiSettings)); }
+  catch (e) { console.warn("操作UI設定の保存に失敗しました:", e); }
+}
+function applyUiSettings() {
+  const size = uiSettings.size;
+  let w, h, radius;
+  if (uiSettings.shape === "mark") {          // 共テのマーク欄風：縦長楕円（幅:高さ ≒ 1:1.4）
+    w = Math.round(size * 0.72); h = size; radius = "50%";
+  } else if (uiSettings.shape === "round") {
+    w = size; h = size; radius = "50%";
+  } else {                                     // 四角（従来）
+    w = size; h = Math.round(size * 0.95); radius = Math.max(6, Math.round(size * 0.24)) + "px";
+  }
+  const root = document.documentElement.style;
+  root.setProperty("--opt-w", w + "px");
+  root.setProperty("--opt-h", h + "px");
+  root.setProperty("--opt-radius", radius);
+  root.setProperty("--opt-font", Math.min(20, Math.max(11, Math.round(size * 0.36))) + "px");
+}
+
+function pushAnswerHistory() {
+  state.undoStack.push({ ...state.answers });
+  if (state.undoStack.length > 100) state.undoStack.shift();
+  state.redoStack = [];
+}
+function resetAnswerHistory() { state.undoStack = []; state.redoStack = []; }
+
+function refreshAnswerUI() {
+  document.querySelectorAll(".opt-btn").forEach(b => {
+    b.classList.toggle("selected", state.answers[b.dataset.mark] === b.dataset.value);
+  });
+  const undoBtn = document.getElementById("undoBtn");
+  const redoBtn = document.getElementById("redoBtn");
+  const clearBtn = document.getElementById("clearAnswersBtn");
+  if (undoBtn) undoBtn.disabled = state.undoStack.length === 0;
+  if (redoBtn) redoBtn.disabled = state.redoStack.length === 0;
+  if (clearBtn) clearBtn.disabled = Object.keys(state.answers).length === 0;
+  if (state.submitted && !state.resultsStale) {
+    // 表示中の結果と回答がずれたら、古い得点をセーブできないようにする
+    state.resultsStale = true;
+    state.savedThisSubmission = false;
+    const y = window.scrollY;
+    render();
+    window.scrollTo(0, y);
+  }
+}
+function undoAnswers() {
+  if (state.undoStack.length === 0) return;
+  state.redoStack.push({ ...state.answers });
+  state.answers = state.undoStack.pop();
+  refreshAnswerUI();
+}
+function redoAnswers() {
+  if (state.redoStack.length === 0) return;
+  state.undoStack.push({ ...state.answers });
+  state.answers = state.redoStack.pop();
+  refreshAnswerUI();
+}
+function clearAllAnswers() {
+  if (Object.keys(state.answers).length === 0) return;
+  if (!window.confirm("選択してある回答をすべて解除しますか？（「1個前に戻る」で戻せます）")) return;
+  pushAnswerHistory();
+  state.answers = {};
+  refreshAnswerUI();
+}
+
+function uiPanelHTML() {
+  const shapeBtn = (shape, label) =>
+    `<button type="button" class="ui-shape-btn${uiSettings.shape === shape ? " active" : ""}" data-shape="${shape}" aria-pressed="${uiSettings.shape === shape}">${label}</button>`;
+  return `
+  <div class="ui-panel${state.uiPanelOpen ? "" : " collapsed"}" id="uiPanel">
+    <button type="button" class="ui-panel-head" id="uiPanelToggle" aria-expanded="${state.uiPanelOpen}">
+      <span>操作UI設定</span><span class="chev">${state.uiPanelOpen ? "▴" : "▾"}</span>
+    </button>
+    <div class="ui-panel-body">
+      <div class="ui-row">
+        <div class="ui-row-label"><span>ボタンの大きさ</span><span class="val" id="optSizeVal">${uiSettings.size}px</span></div>
+        <input type="range" id="optSizeRange" min="${OPT_SIZE_MIN}" max="${OPT_SIZE_MAX}" step="2" value="${uiSettings.size}" aria-label="回答ボタンの大きさ">
+      </div>
+      <div class="ui-row">
+        <div class="ui-row-label"><span>ボタンの形</span></div>
+        <div class="ui-seg">${shapeBtn("square", "四角")}${shapeBtn("mark", "マーク")}${shapeBtn("round", "丸")}</div>
+      </div>
+      <div class="ui-actions">
+        <button type="button" id="undoBtn" ${state.undoStack.length === 0 ? "disabled" : ""}>↩ 1個前</button>
+        <button type="button" id="redoBtn" ${state.redoStack.length === 0 ? "disabled" : ""}>1個後 ↪</button>
+        <button type="button" id="clearAnswersBtn" class="danger" ${Object.keys(state.answers).length === 0 ? "disabled" : ""}>全解除</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function bindUiPanel() {
+  const panel = document.getElementById("uiPanel");
+  if (!panel) return;
+  document.getElementById("uiPanelToggle").addEventListener("click", () => {
+    state.uiPanelOpen = !state.uiPanelOpen;
+    panel.classList.toggle("collapsed", !state.uiPanelOpen);
+    const t = document.getElementById("uiPanelToggle");
+    t.setAttribute("aria-expanded", String(state.uiPanelOpen));
+    t.querySelector(".chev").textContent = state.uiPanelOpen ? "▴" : "▾";
+  });
+  const range = document.getElementById("optSizeRange");
+  range.addEventListener("input", () => {
+    uiSettings.size = Math.min(OPT_SIZE_MAX, Math.max(OPT_SIZE_MIN, Number(range.value) || OPT_SIZE_DEFAULT));
+    document.getElementById("optSizeVal").textContent = uiSettings.size + "px";
+    applyUiSettings();
+    saveUiSettings();
+  });
+  panel.querySelectorAll(".ui-shape-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      uiSettings.shape = btn.dataset.shape;
+      applyUiSettings();
+      saveUiSettings();
+      panel.querySelectorAll(".ui-shape-btn").forEach(b => {
+        const active = b.dataset.shape === uiSettings.shape;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+    });
+  });
+  document.getElementById("undoBtn").addEventListener("click", undoAnswers);
+  document.getElementById("redoBtn").addEventListener("click", redoAnswers);
+  document.getElementById("clearAnswersBtn").addEventListener("click", clearAllAnswers);
 }
 
 /* =========================================================
@@ -781,6 +983,7 @@ function renderSelectionScreen() {
     btn.addEventListener("click", () => {
       state.activeSubject = btn.dataset.subject;
       state.answers = {};
+      resetAnswerHistory();
       state.submitted = false;
       state.savedThisSubmission = false;
       state.screen = "quiz";
@@ -931,12 +1134,14 @@ function renderQuizScreen() {
 
   const subjectRows = state.questionData.filter(r => r.subject === subject);
 
-  let html = `<button type="button" class="back-btn" id="backBtn">← トップ画面に戻る</button>`;
+  let html = uiPanelHTML();
+  html += `<button type="button" class="back-btn" id="backBtn">← トップ画面に戻る</button>`;
   html += `<div class="hex-header"><h1>${escapeHTML(subject)}</h1><p>${escapeHTML(categoryOf(subject))}</p></div>`;
 
   if (subjectRows.length === 0) {
     html += `<div class="empty-msg">問題データが見つかりませんでした。トップ画面に戻ってCSVをご確認ください。</div>`;
     app.innerHTML = html;
+    bindUiPanel();
     document.getElementById("backBtn").addEventListener("click", goToTop);
     return;
   }
@@ -995,6 +1200,7 @@ function renderQuizScreen() {
   html += `</div>`;
 
   app.innerHTML = html;
+  bindUiPanel();
 
   document.getElementById("backBtn").addEventListener("click", goToTop);
 
@@ -1002,18 +1208,13 @@ function renderQuizScreen() {
     btn.addEventListener("click", () => {
       const mid = btn.dataset.mark;
       const val = btn.dataset.value;
-      state.answers[mid] = val;
-      document.querySelectorAll(`.opt-btn[data-mark="${CSS.escape(mid)}"]`).forEach(b => {
-        b.classList.toggle("selected", b.dataset.value === val);
-      });
-      if (state.submitted && !state.resultsStale) {
-        // 表示中の結果と回答がずれたら、古い得点をセーブできないようにする
-        state.resultsStale = true;
-        state.savedThisSubmission = false;
-        const y = window.scrollY;
-        render();
-        window.scrollTo(0, y);
+      pushAnswerHistory();
+      if (state.answers[mid] === val) {
+        delete state.answers[mid];   // 選択中の同じボタンを押したら選択解除
+      } else {
+        state.answers[mid] = val;
       }
+      refreshAnswerUI();
     });
   });
 
@@ -1044,6 +1245,7 @@ function goToTop() {
   state.screen = "top";
   state.activeSubject = null;
   state.answers = {};
+  resetAnswerHistory();
   state.submitted = false;
   render();
 }
@@ -1060,6 +1262,8 @@ function render() {
 }
 
 state.history = loadHistory();
+loadUiSettings();
+applyUiSettings();
 render();
 </script>
 </body>
